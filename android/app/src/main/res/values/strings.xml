@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Zinmatt</string>
+    <string name="title_activity_main">Zinmatt</string>
+    <string name="package_name">com.zinmatt.business</string>
+    <string name="custom_url_scheme">com.zinmatt.business</string>
+</resources>

@@ -1,0 +1,421 @@
+-- ---------------------------------------------------------------------------
+-- Associate payment codes: how a shared Razorpay Payment Page attributes money.
+--
+-- Zinmatt's live Razorpay account takes student payments through Payment
+-- Pages where the student picks an associate code (the field arrives as
+-- payload.payment.entity.notes.class_code on `payment.captured`). Page events
+-- carry no page/link id, so the code is the only attribution signal:
+--
+--   * profiles.payment_code   -- one code per associate, set only by an admin
+--                                (clients have no UPDATE grant on it).
+--   * payment.captured        -- looked up by code -> associate; an unmatched
+--                                or missing code is never guessed: the event is
+--                                parked as `ignored` (visible to admins) and can
+--                                be assigned or dismissed by an admin.
+--   * payment_link.paid       -- unchanged path (mapped razorpay_payment_links
+--                                row), with the code as a fallback.
+--
+-- Still never creates a student/enrollment/EMI -- the associate reconciles a
+-- payment to a student explicitly, exactly as before.
+-- ---------------------------------------------------------------------------
+
+alter table profiles add column payment_code text;
+alter table profiles add constraint profiles_payment_code_format
+  check (payment_code is null or payment_code ~ '^[A-Z0-9][A-Z0-9_-]{2,31}$');
+create unique index profiles_payment_code_key on profiles (payment_code) where payment_code is not null;
+
+comment on column profiles.payment_code is
+  'The code students pick on the Razorpay payment page. Upper-case, admin-managed; '
+  'the ONLY thing that attributes a payment-page payment to this associate.';
+
+alter table payments
+  add column payer_name text,
+  add column payer_code text;
+
+comment on column payments.payer_name is 'Name the payer typed on the Razorpay page -- a hint for reconciliation only, never used for attribution.';
+comment on column payments.payer_code is 'The associate code the payer selected on the Razorpay page (attribution audit trail).';
+
+-- The Razorpay account belongs to the one Zinmatt organization; used only to
+-- make unattributed events visible to that organization's admins.
+create function app.sole_organization_id()
+returns uuid
+language sql
+stable
+security definer
+set search_path = public, pg_temp
+as $$
+  select case when count(*) = 1 then (array_agg(id))[1] end from organizations;
+$$;
+
+-- ---------------------------------------------------------------------------
+-- The one place a Razorpay payment becomes a payments row. Reads everything
+-- it needs from the stored (already redacted) event, is idempotent on the
+-- provider payment id, and never touches students/enrollments.
+-- ---------------------------------------------------------------------------
+create function app.ingest_razorpay_payment(
+  p_event_id        uuid,
+  p_associate_id    uuid,
+  p_organization_id uuid,
+  p_payment_link_id uuid default null
+)
+returns payments
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_event payment_webhook_events;
+  v_payment payments;
+  v_provider_payment_id text;
+  v_amount numeric;
+  v_payer text;
+  v_code text;
+  v_created text;
+  v_occurred timestamptz;
+  v_admin_id uuid;
+  v_from text;
+begin
+  select * into v_event from payment_webhook_events where id = p_event_id for update;
+  if v_event.id is null then
+    raise exception 'EVENT_NOT_FOUND: payment event not found';
+  end if;
+
+  v_provider_payment_id := v_event.payload #>> '{payload,payment,entity,id}';
+  if v_provider_payment_id is null then
+    raise exception 'MALFORMED_EVENT: this event has no payment id';
+  end if;
+
+  v_amount  := round(coalesce((v_event.payload #>> '{payload,payment,entity,amount}')::numeric, 0) / 100.0, 2); -- paise -> rupees
+  v_payer   := nullif(left(trim(coalesce(v_event.payload #>> '{payload,payment,entity,notes,name}', '')), 120), '');
+  v_code    := nullif(upper(trim(coalesce(v_event.payload #>> '{payload,payment,entity,notes,class_code}', ''))), '');
+  v_created := v_event.payload #>> '{payload,payment,entity,created_at}';
+  v_occurred := case when v_created ~ '^[0-9]{9,11}$' then to_timestamp(v_created::double precision) else now() end;
+
+  select * into v_payment from payments where provider = 'razorpay' and provider_payment_id = v_provider_payment_id;
+
+  if v_payment.id is null then
+    insert into payments (
+      student_course_id, amount, method, status, reference, occurred_at,
+      organization_id, associate_id, provider, provider_payment_id, payment_link_id, currency,
+      payer_name, payer_code
+    ) values (
+      null, v_amount, 'razorpay', 'paid', v_provider_payment_id, v_occurred,
+      p_organization_id, p_associate_id, 'razorpay', v_provider_payment_id, p_payment_link_id, 'INR',
+      v_payer, v_code
+    )
+    returning * into v_payment;
+
+    perform events.emit('payment.received', jsonb_build_object(
+      'payment_id', v_payment.id, 'associate_id', p_associate_id, 'amount', v_amount, 'reconciled', false
+    ), p_organization_id);
+    perform app.emit_payment_event('payment.received', p_organization_id, p_associate_id, jsonb_build_object(
+      'payment_id', v_payment.id, 'amount', v_amount, 'reconciled', false
+    ));
+
+    v_from := case when v_payer is null then '' else ' from ' || v_payer end;
+
+    perform app.create_notification(
+      p_organization_id, p_associate_id, 'payment.received', 'Payment received',
+      'Rs ' || v_amount || ' received via Razorpay' || v_from || ' -- not yet linked to a student.',
+      'payment', v_payment.id, 'high'
+    );
+    for v_admin_id in
+      select user_id from organization_members
+      where organization_id = p_organization_id and role in ('admin', 'super_admin') and is_active
+    loop
+      perform app.create_notification(
+        p_organization_id, v_admin_id, 'payment.received', 'Razorpay payment received',
+        'Rs ' || v_amount || ' received via Razorpay' || v_from || ' for associate ' ||
+          coalesce((select full_name from profiles where id = p_associate_id), 'unknown') || '.',
+        'payment', v_payment.id, 'normal'
+      );
+    end loop;
+  end if;
+
+  update payment_webhook_events
+    set processing_status = 'processed', processed_at = now(), processing_error = null,
+        payment_id = v_payment.id, organization_id = p_organization_id
+    where id = p_event_id;
+
+  return v_payment;
+end;
+$$;
+
+revoke all on function app.ingest_razorpay_payment(uuid, uuid, uuid, uuid) from public, anon, authenticated;
+
+-- ---------------------------------------------------------------------------
+-- Webhook entry point (service_role only, via the public wrapper from 0059).
+-- ---------------------------------------------------------------------------
+create or replace function app.process_razorpay_webhook_event(
+  p_provider_event_id text,
+  p_event_type        text,
+  p_payload           jsonb
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_event_id uuid;
+  v_provider_payment_id text;
+  v_link_provider_id text;
+  v_status text;
+  v_code text;
+  v_assoc uuid;
+  v_org uuid;
+  v_link_id uuid;
+  v_payment payments;
+begin
+  begin
+    insert into payment_webhook_events (provider, provider_event_id, event_type, payload)
+    values ('razorpay', p_provider_event_id, p_event_type, p_payload)
+    returning id into v_event_id;
+  exception when unique_violation then
+    return jsonb_build_object('status', 'duplicate', 'provider_event_id', p_provider_event_id);
+  end;
+
+  -- Only these two events can create money in the CRM. Everything else
+  -- (authorized/failed/order.paid/...) is durably logged, nothing more.
+  if p_event_type not in ('payment.captured', 'payment_link.paid') then
+    update payment_webhook_events set processing_status = 'processed', processed_at = now() where id = v_event_id;
+    return jsonb_build_object('status', 'logged', 'event_id', v_event_id);
+  end if;
+
+  v_provider_payment_id := p_payload #>> '{payload,payment,entity,id}';
+  v_status := p_payload #>> '{payload,payment,entity,status}';
+  v_code := nullif(upper(trim(coalesce(p_payload #>> '{payload,payment,entity,notes,class_code}', ''))), '');
+
+  if v_provider_payment_id is null then
+    update payment_webhook_events
+      set processing_status = 'failed', processed_at = now(), processing_error = 'Payload missing payload.payment.entity.id'
+      where id = v_event_id;
+    return jsonb_build_object('status', 'failed', 'event_id', v_event_id, 'reason', 'malformed_payload');
+  end if;
+
+  if p_event_type = 'payment.captured' and v_status is not null and v_status <> 'captured' then
+    update payment_webhook_events set processing_status = 'processed', processed_at = now() where id = v_event_id;
+    return jsonb_build_object('status', 'logged', 'event_id', v_event_id);
+  end if;
+
+  -- 1) A mapped Razorpay Payment Link decides the associate.
+  if p_event_type = 'payment_link.paid' then
+    v_link_provider_id := p_payload #>> '{payload,payment_link,entity,id}';
+    if v_link_provider_id is not null then
+      select id, associate_id, organization_id into v_link_id, v_assoc, v_org
+      from razorpay_payment_links where provider_payment_link_id = v_link_provider_id;
+    end if;
+  end if;
+
+  -- 2) Otherwise the associate code the payer selected on the page.
+  if v_assoc is null and v_code is not null then
+    select p.id, m.organization_id into v_assoc, v_org
+    from profiles p
+    join organization_members m on m.user_id = p.id and m.is_active
+    where p.payment_code = v_code and p.status = 'active'
+    limit 1;
+    if v_assoc is not null then
+      select id into v_link_id from razorpay_payment_links where associate_id = v_assoc and status = 'active';
+    end if;
+  end if;
+
+  -- 3) No owner: never guess. Park it where an admin can see and resolve it.
+  if v_assoc is null then
+    update payment_webhook_events
+      set processing_status = 'ignored', processed_at = now(),
+          organization_id = app.sole_organization_id(),
+          processing_error = case
+            when v_code is null then 'No associate code on this payment'
+            else 'No active associate has the payment code ' || v_code
+          end
+      where id = v_event_id;
+    return jsonb_build_object(
+      'status', 'ignored', 'event_id', v_event_id,
+      'reason', case when v_code is null then 'no_associate_code' else 'unknown_associate_code' end
+    );
+  end if;
+
+  v_payment := app.ingest_razorpay_payment(v_event_id, v_assoc, v_org, v_link_id);
+  return jsonb_build_object('status', 'processed', 'event_id', v_event_id, 'payment_id', v_payment.id);
+end;
+$$;
+
+-- ---------------------------------------------------------------------------
+-- Admin: set / clear an associate's payment code. Payments that already
+-- arrived carrying this code while nobody owned it are attached right away.
+-- ---------------------------------------------------------------------------
+create function public.set_associate_payment_code(p_associate_id uuid, p_code text)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_org uuid := app.current_organization_id();
+  v_code text := nullif(upper(trim(coalesce(p_code, ''))), '');
+  v_link_id uuid;
+  v_event payment_webhook_events;
+  v_attached integer := 0;
+begin
+  if auth.uid() is null or not app.is_admin_or_above() then
+    raise exception 'UNAUTHORIZED: only an admin can set a payment code';
+  end if;
+  if v_org is null then
+    raise exception 'AUTH_REQUIRED: no active organization membership';
+  end if;
+  if not exists (select 1 from organization_members where user_id = p_associate_id and organization_id = v_org and is_active) then
+    raise exception 'ASSOCIATE_NOT_FOUND: target user is not an active member of this organization';
+  end if;
+  if v_code is not null and v_code !~ '^[A-Z0-9][A-Z0-9_-]{2,31}$' then
+    raise exception 'INVALID_CODE: use 3-32 letters, digits, "-" or "_" (for example ZBA250406)';
+  end if;
+
+  begin
+    update profiles set payment_code = v_code, updated_at = now() where id = p_associate_id;
+  exception when unique_violation then
+    raise exception 'CODE_TAKEN: another associate already has the payment code %', v_code;
+  end;
+
+  insert into audit_logs (organization_id, actor_id, action, table_name, record_id, new_values)
+  values (v_org, auth.uid(), 'payment_code_set', 'profiles', p_associate_id, jsonb_build_object('payment_code', v_code));
+
+  if v_code is not null then
+    select id into v_link_id from razorpay_payment_links where associate_id = p_associate_id and status = 'active';
+    for v_event in
+      select * from payment_webhook_events
+      where organization_id = v_org and event_type = 'payment.captured' and processing_status = 'ignored'
+        and upper(trim(coalesce(payload #>> '{payload,payment,entity,notes,class_code}', ''))) = v_code
+      order by received_at
+    loop
+      perform app.ingest_razorpay_payment(v_event.id, p_associate_id, v_org, v_link_id);
+      v_attached := v_attached + 1;
+    end loop;
+  end if;
+
+  return jsonb_build_object('payment_code', v_code, 'attached_payments', v_attached);
+end;
+$$;
+
+revoke all on function public.set_associate_payment_code from public, anon;
+grant execute on function public.set_associate_payment_code to authenticated;
+
+-- ---------------------------------------------------------------------------
+-- Admin: resolve a payment nobody owns -- give it to an associate, or dismiss
+-- it (a payment that is not a CRM sale, e.g. paid straight to Zinmatt).
+-- ---------------------------------------------------------------------------
+create function public.assign_payment_event(p_event_id uuid, p_associate_id uuid)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_org uuid := app.current_organization_id();
+  v_event payment_webhook_events;
+  v_link_id uuid;
+  v_payment payments;
+begin
+  if auth.uid() is null or not app.is_admin_or_above() then
+    raise exception 'UNAUTHORIZED: only an admin can assign a payment';
+  end if;
+  select * into v_event from payment_webhook_events where id = p_event_id and organization_id = v_org;
+  if v_event.id is null then
+    raise exception 'EVENT_NOT_FOUND: payment event not found';
+  end if;
+  if v_event.processing_status = 'processed' then
+    raise exception 'ALREADY_RESOLVED: this payment has already been handled';
+  end if;
+  if v_event.event_type not in ('payment.captured', 'payment_link.paid') then
+    raise exception 'NOT_A_PAYMENT: this event is not a payment';
+  end if;
+  if not exists (select 1 from organization_members where user_id = p_associate_id and organization_id = v_org and is_active) then
+    raise exception 'ASSOCIATE_NOT_FOUND: target user is not an active member of this organization';
+  end if;
+
+  select id into v_link_id from razorpay_payment_links where associate_id = p_associate_id and status = 'active';
+  v_payment := app.ingest_razorpay_payment(p_event_id, p_associate_id, v_org, v_link_id);
+
+  insert into audit_logs (organization_id, actor_id, action, table_name, record_id, new_values)
+  values (v_org, auth.uid(), 'payment_event_assigned', 'payment_webhook_events', p_event_id,
+    jsonb_build_object('associate_id', p_associate_id, 'payment_id', v_payment.id));
+
+  return jsonb_build_object('payment_id', v_payment.id);
+end;
+$$;
+
+revoke all on function public.assign_payment_event from public, anon;
+grant execute on function public.assign_payment_event to authenticated;
+
+create function public.dismiss_payment_event(p_event_id uuid)
+returns void
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_org uuid := app.current_organization_id();
+  v_event payment_webhook_events;
+begin
+  if auth.uid() is null or not app.is_admin_or_above() then
+    raise exception 'UNAUTHORIZED: only an admin can dismiss a payment event';
+  end if;
+  select * into v_event from payment_webhook_events where id = p_event_id and organization_id = v_org;
+  if v_event.id is null then
+    raise exception 'EVENT_NOT_FOUND: payment event not found';
+  end if;
+  if v_event.processing_status = 'processed' then
+    raise exception 'ALREADY_RESOLVED: this payment has already been handled';
+  end if;
+
+  update payment_webhook_events
+    set processing_status = 'processed', processed_at = now(),
+        processing_error = 'Dismissed by an admin (not a CRM payment)'
+    where id = p_event_id;
+
+  insert into audit_logs (organization_id, actor_id, action, table_name, record_id, new_values)
+  values (v_org, auth.uid(), 'payment_event_dismissed', 'payment_webhook_events', p_event_id, jsonb_build_object('previous_status', v_event.processing_status));
+end;
+$$;
+
+revoke all on function public.dismiss_payment_event from public, anon;
+grant execute on function public.dismiss_payment_event to authenticated;
+
+-- ---------------------------------------------------------------------------
+-- Admin "needs attention" list: now with what an admin needs to act on a
+-- payment (amount, payer name, the code that was entered).
+-- ---------------------------------------------------------------------------
+create or replace function public.list_payment_sync_issues(p_page integer default 1, p_page_size integer default 20)
+returns jsonb
+language sql
+stable
+security invoker
+set search_path = public, pg_temp
+as $$
+  with filtered as (
+    select e.* from payment_webhook_events e
+    where e.organization_id = app.current_organization_id() and e.processing_status in ('failed', 'ignored', 'pending')
+  ),
+  paged as (
+    select f.*, count(*) over () as total_count
+    from filtered f
+    order by f.received_at desc
+    limit least(greatest(coalesce(p_page_size, 20), 1), 100)
+    offset greatest(coalesce(p_page, 1) - 1, 0) * least(greatest(coalesce(p_page_size, 20), 1), 100)
+  )
+  select jsonb_build_object(
+    'items', coalesce(jsonb_agg(jsonb_build_object(
+      'id', paged.id, 'provider', paged.provider, 'provider_event_id', paged.provider_event_id,
+      'event_type', paged.event_type, 'processing_status', paged.processing_status,
+      'processing_error', paged.processing_error, 'payment_id', paged.payment_id,
+      'received_at', paged.received_at, 'processed_at', paged.processed_at,
+      'amount', round(coalesce((paged.payload #>> '{payload,payment,entity,amount}')::numeric, 0) / 100.0, 2),
+      'payer_name', nullif(paged.payload #>> '{payload,payment,entity,notes,name}', ''),
+      'payer_code', nullif(paged.payload #>> '{payload,payment,entity,notes,class_code}', ''),
+      'provider_payment_id', paged.payload #>> '{payload,payment,entity,id}'
+    ) order by paged.received_at desc), '[]'::jsonb),
+    'total_count', coalesce(max(paged.total_count), 0),
+    'page', greatest(coalesce(p_page, 1), 1),
+    'page_size', least(greatest(coalesce(p_page_size, 20), 1), 100)
+  )
+  from paged;
+$$;
